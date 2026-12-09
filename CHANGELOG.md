@@ -4,6 +4,9 @@ All notable changes. Format based on Keep a Changelog. Dates are in Asia/Dubai t
 
 ## [Unreleased]
 
+### Changed — proforma and tax invoice print design (not deployed)
+- PI and TI PDFs follow the client's invoice design (`requirements/PI260181.pdf`, `TI-260113.pdf`): black header/footer bars, item grid with light blue (PI) / light green (TI) rows, bank box beside the totals, PI terms and signatory, TI amount in words and certification. Per-line VAT columns are no longer printed on the TI (VAT shows in the totals).
+
 ### Added — tax invoices behind a module switch (not deployed; switched off)
 - Tax invoices from a sales order or by converting a proforma; FTA print (PDF); money received on the proformas is applied automatically; free advances can be applied; receipts can be recorded against an invoice (TD-045).
 - Delivery notes: only for a fully paid tax invoice; partial dispatch; stock out with COGS; PDF gate pass (TD-048).
