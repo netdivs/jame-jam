@@ -1,10 +1,11 @@
 // Printable documents (T11-05, TD-035): each builder loads one stored document, checks the user may view it, and
 // maps it to a PrintDoc. Figures come from the stored values and snapshots, formatted like the screens.
 // Tax invoice, delivery note and credit note: built on the C4/C7 proposals (module switch features.salesInvoicing).
-import { AppError, Ctx, D, assertCan, prisma, toDateOnly } from "../core";
+import { AppError, Ctx, D, Dec, ZERO, assertCan, prisma, round2, sum, toDateOnly } from "../core";
 import { fmtDate, fmtMoney, fmtSqm } from "@/lib/format";
 import { partyStatement, type PartyType } from "../accounting/ledgers";
-import type { CompanyHeader, PrintDoc } from "./types";
+import type { CompanyHeader, InvoiceLayout, PrintDoc } from "./types";
+import { aedInWords } from "./words";
 import { getSetting } from "../settings";
 import { companyImages } from "../files";
 
@@ -23,8 +24,85 @@ export async function companyHeader(): Promise<CompanyHeader> {
     name: c?.legalName || c?.displayName || "Jame Jam",
     lines: nonEmpty([c?.address, c?.trn && `TRN ${c.trn}`, [c?.phone, c?.email].filter(Boolean).join(" · ") || null]),
     bank: nonEmpty([c?.bankName && `${c.bankName}${c.bankBranch ? `, ${c.bankBranch}` : ""}`, c?.bankAccountNo && `Account ${c.bankAccountNo}`, c?.iban && `IBAN ${c.iban}`, c?.swift && `SWIFT ${c.swift}`]),
+    shortName: c?.displayName || "Jame Jam",
+    address: c?.address,
+    phone: c?.phone,
+    trn: c?.trn,
+    bankRows: [
+      ["Beneficiary Name", c?.legalName || c?.displayName || ""],
+      ["Account Number AED", [c?.bankAccountNo, c?.iban && `IBAN: ${c.iban}`].filter(Boolean).join("   ")],
+      ["Bank Name", c?.bankName ?? ""],
+      ["Bank SWIFT Code", c?.swift ?? ""],
+      ["Bank Address", c?.bankBranch ?? ""],
+    ].filter(([, v]) => v) as [string, string][],
   };
 }
+
+// ── The client's invoice design (proforma and tax invoice) ──
+const PI_TINT = "#dcf0f7"; // light blue
+const TI_TINT = "#e2efda"; // light green
+
+type InvoiceLine = {
+  lineNo: number;
+  description: string | null;
+  sqm: Dec;
+  unitPrice: Dec;
+  discount: Dec;
+  headerDiscount: Dec;
+  netAmount: Dec;
+  product: { itemCode: string; name: string };
+  taxCode: { type: string; rate: Dec };
+};
+
+/**
+ * Lines and totals in the design's shape: unit price and price excl. VAT before discount, then gross amount −
+ * discount = net amount, + VAT = total. Exclusive prices print as stored. For VAT-inclusive documents the discount is
+ * taken out of VAT at the line's rate, so gross − discount equals the stored net exactly; net, VAT and total are always
+ * the stored figures.
+ */
+function invoiceFigures(mode: "INCLUSIVE" | "EXCLUSIVE", items: InvoiceLine[], doc: { netTotal: Dec; vatTotal: Dec; total: Dec }) {
+  const rows = items.map((i) => {
+    const rate = i.taxCode.type === "SR" ? D(i.taxCode.rate) : ZERO;
+    const disc = D(i.discount).plus(i.headerDiscount);
+    const discExcl = mode === "INCLUSIVE" ? round2(disc.times(100).div(D(100).plus(rate))) : disc;
+    const price = D(i.netAmount).plus(discExcl);
+    const unit = mode === "EXCLUSIVE" ? D(i.unitPrice) : D(i.sqm).gt(0) ? price.div(i.sqm) : ZERO;
+    return { i, rate, discExcl, price, unit };
+  });
+  const gross = sum(rows.map((r) => r.price));
+  const discount = sum(rows.map((r) => r.discExcl));
+  const rates = [...new Set(rows.map((r) => r.rate.toString()))];
+  const vatLabel = rates.length === 1 && rates[0] !== "0" ? `VAT ${rates[0]}%` : "VAT";
+  return {
+    lines: rows.map(({ i, price, unit }) => ({
+      n: String(i.lineNo),
+      code: i.product.itemCode,
+      desc: `${i.product.name}${i.description ? `\n${i.description}` : ""}`,
+      qty: fmtSqm(D(i.sqm)),
+      uom: "SQM",
+      unit: AED(unit),
+      price: AED(price),
+    })),
+    totalQty: fmtSqm(sum(items.map((i) => D(i.sqm)))),
+    totals: [
+      ["Gross Amount", AED(gross)],
+      ["Discount", AED(discount)],
+      ["Net Amount", AED(doc.netTotal)],
+      [vatLabel, AED(doc.vatTotal)],
+      ["TOTAL", AED(doc.total)],
+    ] as [string, string][],
+  };
+}
+
+const PI_DISCLAIMER =
+  "Marbles and stones being natural products are bound to have variations in colour, pattern and veins. All the above items being natural products, we do not guarantee that they fully match the sample shown. Jame Jam shall not be responsible for any variations found in the material before or after supply. Purchased material is not returnable or refundable.";
+const PI_DELIVERY_TERM = "Material is ready for collection.";
+const PI_PAYMENT_TERM = "100% before collection from Al Sajja Sharjah Store.";
+const TI_CERTIFY = [
+  "The Tax Invoice is correct.",
+  "All information stated herein is true and correct.",
+  "Any discrepancy should be notified within 7 days from the date of this invoice.",
+];
 
 const notFound = (what: string): never => {
   throw new AppError("NOT_FOUND", `${what} not found`);
@@ -134,8 +212,26 @@ async function so(ctx: Ctx, id: string): Promise<PrintDoc> {
 
 async function pi(ctx: Ctx, id: string): Promise<PrintDoc> {
   assertCan(ctx, "sales.view");
-  const p = (await prisma.proformaInvoice.findUnique({ where: { id }, include: { salesOrder: true, items: { orderBy: { lineNo: "asc" }, include: { product: true } } } })) ?? notFound("Proforma invoice");
+  const p = (await prisma.proformaInvoice.findUnique({ where: { id }, include: { salesOrder: true, items: { orderBy: { lineNo: "asc" }, include: { product: true, taxCode: true } } } })) ?? notFound("Proforma invoice");
+  const fig = invoiceFigures(p.priceMode, p.items, p);
+  const invoice: InvoiceLayout = {
+    tint: PI_TINT,
+    titleAlign: "right",
+    facts: [["Invoice #:", p.number], ["Date:", fmtDate(p.date)], ["Valid until:", fmtDate(p.expiryDate)], ["Sales order:", p.salesOrder.number]],
+    customer: { lines: nonEmpty([p.customerName, p.customerAddress, p.customerMobile && `Mobile: ${p.customerMobile}`]), trn: p.customerTrn ?? "" },
+    ...fig,
+    extraTotals: D(p.receivedAmount).gt(0) ? [["Received", AED(p.receivedAmount)], ["Balance due", AED(D(p.total).minus(p.receivedAmount))]] : undefined,
+    terms: [
+      ["Disclaimer", PI_DISCLAIMER],
+      ["Delivery Term", PI_DELIVERY_TERM],
+      ["Payment Term", p.terms || PI_PAYMENT_TERM],
+      ["Note", `Validity of this proforma invoice is ${p.validityDays} day(s), until ${fmtDate(p.expiryDate)}. It is considered invalid in case of non-payment.`],
+      ...(p.notes ? ([["Remarks", p.notes]] as [string, string][]) : []),
+    ],
+    signatory: true,
+  };
   return {
+    invoice,
     title: "Proforma Invoice",
     number: p.number,
     fileName: p.number,
@@ -161,7 +257,23 @@ async function ti(ctx: Ctx, id: string): Promise<PrintDoc> {
   const t = (await prisma.taxInvoice.findUnique({ where: { id }, include: { salesOrder: true, proformaInvoice: true, items: { orderBy: { lineNo: "asc" }, include: { product: true, taxCode: true } } } })) ?? notFound("Tax invoice");
   const withRef = (await getSetting("vat.invoicePriceDisplay")) === "EXCLUSIVE_WITH_INCLUSIVE_REF";
   const money = (v: { toString(): string }) => fmtMoney(D(v.toString()));
+  const company = await prisma.companySetting.findUnique({ where: { id: 1 }, select: { phone: true } });
+  const fig = invoiceFigures(t.priceMode, t.items, t);
+  const invoice: InvoiceLayout = {
+    tint: TI_TINT,
+    titleAlign: "center",
+    facts: [["Invoice #:", t.number], ["Date:", fmtDate(t.date)], ["Date of supply:", fmtDate(t.date)], ["Sales order:", t.salesOrder.number], ...(t.proformaInvoice ? ([["Proforma:", t.proformaInvoice.number]] as [string, string][]) : [])],
+    customer: { lines: nonEmpty([t.customerName, t.customerAddress, t.customerMobile && `Mobile: ${t.customerMobile}`]), trn: t.customerTrn ?? "" },
+    supplier: nonEmpty([t.companyName, t.companyAddress, t.companyTrn && `TRN: ${t.companyTrn}`, company?.phone && `Contact: ${company.phone}`]),
+    ...fig,
+    extraTotals: D(t.settledAmount).gt(0) ? [["Paid", AED(t.settledAmount)], ["Balance due", AED(D(t.total).minus(t.settledAmount))]] : undefined,
+    amountInWords: aedInWords(D(t.total).toFixed(2)),
+    certify: TI_CERTIFY,
+    terms: t.notes ? [["Remarks", t.notes]] : [],
+    signatory: false,
+  };
   return {
+    invoice,
     title: "Tax Invoice",
     number: t.number,
     fileName: t.number,

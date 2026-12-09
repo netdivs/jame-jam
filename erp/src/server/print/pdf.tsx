@@ -2,6 +2,7 @@
 // repeating table header, page numbers. Pure layout: the data comes in as a PrintDoc.
 import { Document, Image, Page, StyleSheet, Text, View, renderToBuffer } from "@react-pdf/renderer";
 import type { CompanyHeader, PrintDoc } from "./types";
+import { InvoicePage } from "./invoice-pdf";
 
 const ink = "#0f1b33";
 const muted = "#55627a";
@@ -26,6 +27,13 @@ const s = StyleSheet.create({
 function PrintPdf({ doc, company, printedAt }: { doc: PrintDoc; company: CompanyHeader; printedAt: string }) {
   const totalWidth = doc.columns.reduce((a, c) => a + (c.width ?? 1), 0);
   const w = (c: { width?: number }) => `${((c.width ?? 1) / totalWidth) * 100}%`;
+  if (doc.invoice) {
+    return (
+      <Document title={`${doc.title} ${doc.number}`} author={company.name} creator="Jame Jam ERP" producer="Jame Jam ERP">
+        <InvoicePage doc={doc} inv={doc.invoice} company={company} />
+      </Document>
+    );
+  }
   return (
     <Document title={`${doc.title} ${doc.number}`} author={company.name} creator="Jame Jam ERP" producer="Jame Jam ERP">
       <Page size="A4" style={s.page}>
